@@ -14,7 +14,7 @@ fetchLatestWaWebVersion, fetchLatestBaileysVersion, DisconnectReason } = require
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
 const crypto = require('crypto');
-const sharp = require('sharp');
+const jimp = require('jimp');
 const fs = require('fs/promises');
 const path = require('path');
 
@@ -361,7 +361,7 @@ async function createCompactChannelLinkPreview(text) {
     });
     const imageUrl = info.images?.[0];
     if (!imageUrl) {
-        return null;
+        throw new Error('The linked page did not provide a preview image');
     }
 
     const response = await fetch(imageUrl, { signal: AbortSignal.timeout(15000) });
@@ -369,11 +369,10 @@ async function createCompactChannelLinkPreview(text) {
         throw new Error(`Preview image returned HTTP ${response.status}`);
     }
     const imageBuffer = Buffer.from(await response.arrayBuffer());
-    const jpegThumbnail = await sharp(imageBuffer)
-        .rotate()
-        .resize({ width: 192, height: 192, fit: 'inside', withoutEnlargement: true })
-        .jpeg({ quality: 85 })
-        .toBuffer();
+    const image = await jimp.Jimp.read(imageBuffer);
+    image.resize({ w: 192, mode: jimp.ResizeStrategy.BILINEAR });
+    const jpegThumbnail = await image.getBuffer('image/jpeg', { quality: 85 });
+    const { width, height } = image.bitmap;
 
     return {
         'canonical-url': info.url || matchedText,
@@ -381,6 +380,8 @@ async function createCompactChannelLinkPreview(text) {
         title: info.title || '',
         description: info.description || '',
         jpegThumbnail,
+        thumbnailWidth: width,
+        thumbnailHeight: height,
     };
 }
 
@@ -577,11 +578,9 @@ const sock = makeWASocket({
                     for (let mIndex = startMessageIndex; mIndex < messages.length; mIndex++) {
                         const finalizedMessage = applySpintax(messages[mIndex]);
                         console.log(` -> Sending channel message #${mIndex + 1}/${messages.length}...`);
-                        let linkPreview = null;
-                        try {
-                            linkPreview = await createCompactChannelLinkPreview(finalizedMessage);
-                        } catch (err) {
-                            console.warn(`Could not create compact link preview for channel message #${mIndex + 1}: ${err.message}`);
+                        const linkPreview = await createCompactChannelLinkPreview(finalizedMessage);
+                        if (linkPreview) {
+                            console.log(`Prepared compact link preview (${linkPreview.thumbnailWidth}x${linkPreview.thumbnailHeight}).`);
                         }
                         await sendMessageWithRetry(sock, channelInfo.id, {
                             text: finalizedMessage,
