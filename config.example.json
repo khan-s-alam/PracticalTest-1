@@ -28,13 +28,24 @@
       ]
     }
   ],
-  "channel": {
-    "inviteLink": "https://whatsapp.com/channel/YOUR_CHANNEL_INVITE_CODE",
-    "sources": [
-      {
-        "type": "file",
-        "path": "messages/channel.txt"
-      }
-    ]
-  }
+  "channels": [
+    {
+      "inviteLink": "https://whatsapp.com/channel/FIRST_CHANNEL_INVITE_CODE",
+      "sources": [
+        {
+          "type": "file",
+          "path": "messages/channel.txt"
+        }
+      ]
+    },
+    {
+      "inviteLink": "https://whatsapp.com/channel/SECOND_CHANNEL_INVITE_CODE",
+      "sources": [
+        {
+          "type": "file",
+          "path": "messages/channel.txt"
+        }
+      ]
+    }
+  ]
 }

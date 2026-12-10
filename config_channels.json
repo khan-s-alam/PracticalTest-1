@@ -1,0 +1,17 @@
+{
+  "channels": [
+    {
+      "inviteLink": "https://whatsapp.com/channel/0029VbDkVHiJP218kKS6Fh1x",
+      "sources": [
+        {
+          "type": "url",
+          "url": "https://jobs.e-next.in/public/meta_info/utxt.php?category=IT+%26+Software"
+        },
+        {
+          "type": "file",
+          "path": "messages/channel.txt"
+        }
+      ]
+    }
+  ]
+}

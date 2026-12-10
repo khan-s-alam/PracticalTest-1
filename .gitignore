@@ -4,6 +4,7 @@ group-jid-map.json
 config.json
 forward-config.json
 
+
 .env
 .env.*
 !.env.example
@@ -15,3 +16,4 @@ pnpm-debug.log*
 .DS_Store
 Thumbs.db
 Desktop.ini
+config.example.json
