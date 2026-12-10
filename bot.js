@@ -1,4 +1,16 @@
-const { makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
+// --- PLACE THIS AT THE VERY TOP OF bot.js ---
+const originalStdoutWrite = process.stdout.write;
+process.stdout.write = function(chunk, encoding, callback) {
+    if (typeof chunk === 'string' && (chunk.includes('SessionEntry') || chunk.includes('Closing session'))) {
+        return true; 
+    }
+    return originalStdoutWrite.call(process.stdout, chunk, encoding, callback);
+};
+// -------------------------------------------
+
+
+const { makeWASocket, useMultiFileAuthState,
+fetchLatestWaWebVersion, fetchLatestBaileysVersion, DisconnectReason } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
 const fs = require('fs/promises');
@@ -9,6 +21,21 @@ const logger = pino({ level: 'silent' });
 
 const CONFIG_FILE = path.join(__dirname, 'config.json');
 const GROUP_JID_MAP_FILE = path.join(__dirname, 'group-jid-map.json');
+
+
+async function resolveWaVersion() {
+  try {
+    const waWeb = await fetchLatestWaWebVersion();
+    if (waWeb?.version) return waWeb.version;
+  } catch (_) {}
+
+  try {
+    const baileysVer = await fetchLatestBaileysVersion();
+    if (baileysVer?.version) return baileysVer.version;
+  } catch (_) {}
+
+  return undefined;
+}
 
 async function loadConfig() {
     let contents;
@@ -218,12 +245,16 @@ async function startBot() {
     const groupJidMap = await loadGroupJidMap();
     const { state, saveCreds } = await useMultiFileAuthState('auth_info');
     
-    const sock = makeWASocket({
-        auth: state,
-        logger,
-        printQRInTerminal: false,
-        generateHighQualityLinkPreview: true
-    });
+const version = await resolveWaVersion();
+
+const sock = makeWASocket({
+  auth: state,
+  ...(version ? { version } : {}),
+  logger,
+  printQRInTerminal: false,
+  generateHighQualityLinkPreview: true,
+});
+
     let broadcastStarted = false;
     let stopping = false;
 
@@ -304,6 +335,7 @@ async function startBot() {
             console.log('\n========================================');
             console.log('All configured groups have been processed.');
             console.log('========================================\n');
+await new Promise(resolve => setTimeout(resolve, 2500));
             stopping = true;
             await sock.end(undefined);
             console.log('WhatsApp connection closed. The process will now exit.');
