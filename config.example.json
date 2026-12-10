@@ -27,5 +27,14 @@
         }
       ]
     }
-  ]
+  ],
+  "channel": {
+    "inviteLink": "https://whatsapp.com/channel/YOUR_CHANNEL_INVITE_CODE",
+    "sources": [
+      {
+        "type": "file",
+        "path": "messages/channel.txt"
+      }
+    ]
+  }
 }

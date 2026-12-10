@@ -13,6 +13,7 @@ const { makeWASocket, useMultiFileAuthState,
 fetchLatestWaWebVersion, fetchLatestBaileysVersion, DisconnectReason } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
+const crypto = require('crypto');
 const fs = require('fs/promises');
 const path = require('path');
 
@@ -21,6 +22,7 @@ const logger = pino({ level: 'silent' });
 
 const CONFIG_FILE = path.join(__dirname, 'config.json');
 const GROUP_JID_MAP_FILE = path.join(__dirname, 'group-jid-map.json');
+const BROADCAST_PROGRESS_FILE = path.join(__dirname, 'broadcast-progress.json');
 
 
 async function resolveWaVersion() {
@@ -35,6 +37,25 @@ async function resolveWaVersion() {
   } catch (_) {}
 
   return undefined;
+}
+
+function normalizeSources(sources, label) {
+    if (!Array.isArray(sources) || sources.length === 0) {
+        throw new Error(`${label} must contain a non-empty "sources" array`);
+    }
+
+    return sources.map((source, sourceIndex) => {
+        if (!source || typeof source !== 'object' || Array.isArray(source)) {
+            throw new Error(`Source #${sourceIndex + 1} for ${label} must be an object`);
+        }
+        if (source.type === 'url' && typeof source.url === 'string' && URL.canParse(source.url)) {
+            return { type: 'url', url: source.url };
+        }
+        if (source.type === 'file' && typeof source.path === 'string' && source.path.trim()) {
+            return { type: 'file', path: path.resolve(__dirname, source.path) };
+        }
+        throw new Error(`Source #${sourceIndex + 1} for ${label} must have type "url" with a valid URL or type "file" with a path`);
+    });
 }
 
 async function loadConfig() {
@@ -76,27 +97,30 @@ async function loadConfig() {
             inviteCodes.add(inviteCode);
         }
 
-        if (!Array.isArray(group.sources) || group.sources.length === 0) {
-            throw new Error(`Group #${index + 1} in ${CONFIG_FILE} must have a non-empty "sources" array`);
-        }
-        const sources = group.sources.map((source, sourceIndex) => {
-            if (!source || typeof source !== 'object' || Array.isArray(source)) {
-                throw new Error(`Source #${sourceIndex + 1} for group #${index + 1} must be an object`);
-            }
-            if (source.type === 'url' && typeof source.url === 'string' && URL.canParse(source.url)) {
-                return { type: 'url', url: source.url };
-            }
-            if (source.type === 'file' && typeof source.path === 'string' && source.path.trim()) {
-                return { type: 'file', path: path.resolve(__dirname, source.path) };
-            }
-            throw new Error(`Source #${sourceIndex + 1} for group #${index + 1} must have type "url" with a valid URL or type "file" with a path`);
-        });
+        const sources = normalizeSources(group.sources, `group #${index + 1} in ${CONFIG_FILE}`);
         for (const inviteCode of normalizedCodes) {
             groups.push({ inviteCode, sources });
         }
     });
 
-    return { groups };
+    let channel;
+    if (config.channel !== undefined && config.channel !== null) {
+        if (!config.channel || typeof config.channel !== 'object' || Array.isArray(config.channel)) {
+            throw new Error(`"channel" in ${CONFIG_FILE} must be an object`);
+        }
+        const inviteLink = config.channel.inviteLink;
+        if (typeof inviteLink !== 'string' ||
+            !URL.canParse(inviteLink) ||
+            !new URL(inviteLink).pathname.includes('/channel/')) {
+            throw new Error(`"channel.inviteLink" in ${CONFIG_FILE} must be a valid WhatsApp channel invite link`);
+        }
+        channel = {
+            inviteLink,
+            sources: normalizeSources(config.channel.sources, `"channel" in ${CONFIG_FILE}`),
+        };
+    }
+
+    return { groups, channel };
 }
 
 async function loadGroupJidMap() {
@@ -125,6 +149,71 @@ async function loadGroupJidMap() {
 
 async function saveGroupJidMap(groupJidMap) {
     await fs.writeFile(GROUP_JID_MAP_FILE, `${JSON.stringify(groupJidMap, null, 2)}\n`, 'utf8');
+}
+
+function getFingerprint(value) {
+    return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+async function loadBroadcastProgress(config) {
+    const configFingerprint = getFingerprint({ groups: config.groups, channel: config.channel || null });
+    let contents;
+    try {
+        contents = await fs.readFile(BROADCAST_PROGRESS_FILE, 'utf8');
+    } catch (err) {
+        if (err.code === 'ENOENT') {
+            return {
+                configFingerprint,
+                nextGroupIndex: 0,
+                nextMessageIndex: 0,
+                messageFingerprint: null,
+                channelCompleted: false,
+            };
+        }
+        throw err;
+    }
+
+    const progress = JSON.parse(contents);
+    if (!progress || typeof progress !== 'object' || Array.isArray(progress)) {
+        throw new Error(`${BROADCAST_PROGRESS_FILE} must contain a JSON object`);
+    }
+    if (progress.configFingerprint !== configFingerprint) {
+        console.log('Broadcast configuration changed; starting a new broadcast from the first group.');
+        return {
+            configFingerprint,
+            nextGroupIndex: 0,
+            nextMessageIndex: 0,
+            messageFingerprint: null,
+            channelCompleted: false,
+        };
+    }
+    if (!Number.isInteger(progress.nextGroupIndex) ||
+        progress.nextGroupIndex < 0 ||
+        progress.nextGroupIndex > config.groups.length ||
+        !Number.isInteger(progress.nextMessageIndex) ||
+        progress.nextMessageIndex < 0 ||
+        (progress.messageFingerprint !== null && typeof progress.messageFingerprint !== 'string') ||
+        typeof progress.channelCompleted !== 'boolean') {
+        throw new Error(`${BROADCAST_PROGRESS_FILE} contains invalid broadcast progress`);
+    }
+
+    return progress;
+}
+
+async function saveBroadcastProgress(progress) {
+    const temporaryFile = `${BROADCAST_PROGRESS_FILE}.tmp`;
+    await fs.writeFile(temporaryFile, `${JSON.stringify(progress, null, 2)}\n`, 'utf8');
+    await fs.rename(temporaryFile, BROADCAST_PROGRESS_FILE);
+}
+
+async function clearBroadcastProgress() {
+    try {
+        await fs.unlink(BROADCAST_PROGRESS_FILE);
+    } catch (err) {
+        if (err.code !== 'ENOENT') {
+            throw err;
+        }
+    }
 }
 
 function extractWhatsAppMessage(html) {
@@ -216,20 +305,24 @@ async function fetchMessages(sources) {
 }
 
 // Integrated anti-ban network logic runner with human chat presence updates
-async function sendMessageWithRetry(sock, jid, content, maxRetries = 3) {
+async function sendMessageWithRetry(sock, jid, content, maxRetries = 3, showPresence = true) {
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
-            // Mimic human workflow: send typing indicators
-            await sock.sendPresenceUpdate('composing', jid);
-            const typingDelay = Math.floor(Math.random() * 3000) + 3000; // 3-6s natural delay
-            await new Promise(resolve => setTimeout(resolve, typingDelay));
-            await sock.sendPresenceUpdate('paused', jid);
+            if (showPresence) {
+                await sock.sendPresenceUpdate('composing', jid);
+                const typingDelay = Math.floor(Math.random() * 3000) + 3000;
+                await new Promise(resolve => setTimeout(resolve, typingDelay));
+                await sock.sendPresenceUpdate('paused', jid);
+            }
 
             const result = await sock.sendMessage(jid, content);
             if (result?.status === 1 || result?.key?.id) {
                 return result;
             }
             console.warn(`⚠️ sendMessage returned unexpected result (attempt ${attempt}):`, JSON.stringify(result));
+            if (attempt === maxRetries) {
+                throw new Error('sendMessage returned an unexpected result after all retries');
+            }
         } catch (err) {
             console.error(`❌ sendMessage failed (attempt ${attempt}/${maxRetries}):`, err.message);
             if (attempt === maxRetries) throw err;
@@ -243,6 +336,7 @@ async function sendMessageWithRetry(sock, jid, content, maxRetries = 3) {
 async function startBot() {
     const config = await loadConfig();
     const groupJidMap = await loadGroupJidMap();
+    const progress = await loadBroadcastProgress(config);
     const { state, saveCreds } = await useMultiFileAuthState('auth_info');
     
 const version = await resolveWaVersion();
@@ -285,14 +379,35 @@ const sock = makeWASocket({
             console.log('\n========================================');
             console.log('Successfully connected to WhatsApp!');
             console.log('========================================\n');
-            
-            for (let i = 0; i < config.groups.length; i++) {
+            if (progress.nextGroupIndex > 0 || progress.nextMessageIndex > 0) {
+                if (progress.nextGroupIndex >= config.groups.length) {
+                    console.log('All groups were already sent; finalizing the saved progress.');
+                } else {
+                    console.log(`Resuming from group #${progress.nextGroupIndex + 1}, message #${progress.nextMessageIndex + 1}.`);
+                }
+            }
+
+            let broadcastFailed = false;
+            for (let i = progress.nextGroupIndex; i < config.groups.length; i++) {
                 const { inviteCode: code, sources } = config.groups[i];
                 try {
                     const messages = await fetchMessages(sources);
                     if (messages.length === 0) {
-                        console.error(`No messages loaded for group #${i + 1}; skipping.`);
-                        continue;
+                        throw new Error(`No messages loaded for group #${i + 1}`);
+                    }
+
+                    const messageFingerprint = getFingerprint(messages);
+                    let startMessageIndex = i === progress.nextGroupIndex
+                        ? progress.nextMessageIndex
+                        : 0;
+                    if (i === progress.nextGroupIndex &&
+                        startMessageIndex > 0 &&
+                        (startMessageIndex > messages.length || progress.messageFingerprint !== messageFingerprint)) {
+                        console.warn('Message content changed since the previous run; restarting this group from its first message.');
+                        startMessageIndex = 0;
+                        progress.nextMessageIndex = 0;
+                        progress.messageFingerprint = null;
+                        await saveBroadcastProgress(progress);
                     }
 
                     let groupJid = groupJidMap[code];
@@ -307,12 +422,22 @@ const sock = makeWASocket({
                         console.log(`Target: ${groupInfo.subject} (${groupJid}); saved to JID map.`);
                     }
 
-                    for (let mIndex = 0; mIndex < messages.length; mIndex++) {
+                    for (let mIndex = startMessageIndex; mIndex < messages.length; mIndex++) {
                         let finalizedMessage = applySpintax(messages[mIndex]);
                         console.log(` -> Sending message #${mIndex + 1}/${messages.length}...`);
                         
                         // Robust sending routine handling retries and typing behavior representation
                         await sendMessageWithRetry(sock, groupJid, { text: finalizedMessage });
+                        if (mIndex + 1 < messages.length) {
+                            progress.nextGroupIndex = i;
+                            progress.nextMessageIndex = mIndex + 1;
+                            progress.messageFingerprint = messageFingerprint;
+                        } else {
+                            progress.nextGroupIndex = i + 1;
+                            progress.nextMessageIndex = 0;
+                            progress.messageFingerprint = null;
+                        }
+                        await saveBroadcastProgress(progress);
                         
                         if (mIndex < messages.length - 1) {
                             const internalSpacing = Math.floor(Math.random() * 4000) + 6000; // 6-10s human gap between separate text boxes
@@ -329,14 +454,71 @@ const sock = makeWASocket({
 
                 } catch (err) {
                     console.error(`❌ Failed processing invite code ${code}:`, err.message);
+                    broadcastFailed = true;
+                    stopping = true;
+                    break;
                 }
             }
 
-            console.log('\n========================================');
-            console.log('All configured groups have been processed.');
-            console.log('========================================\n');
-await new Promise(resolve => setTimeout(resolve, 2500));
+            if (!broadcastFailed && config.channel && !progress.channelCompleted) {
+                try {
+                const channelInviteCode = new URL(config.channel.inviteLink).pathname.split('/').filter(Boolean).pop();
+                const channelInfo = await sock.newsletterMetadata('invite', channelInviteCode);
+                if (!channelInfo?.id) {
+                    throw new Error('Could not resolve the WhatsApp channel from its invite link');
+                }
+
+                const messages = await fetchMessages(config.channel.sources);
+                if (messages.length === 0) {
+                    throw new Error('No messages loaded for the channel');
+                }
+                const messageFingerprint = getFingerprint(messages);
+                let startMessageIndex = progress.nextMessageIndex;
+                if (startMessageIndex > 0 &&
+                    (startMessageIndex > messages.length || progress.messageFingerprint !== messageFingerprint)) {
+                    console.warn('Channel message content changed since the previous run; restarting channel messages from the beginning.');
+                    startMessageIndex = 0;
+                    progress.nextMessageIndex = 0;
+                    progress.messageFingerprint = null;
+                    await saveBroadcastProgress(progress);
+                }
+
+                console.log(`\n[Channel] Posting ${messages.length} message(s) to ${channelInfo.id}...`);
+                for (let mIndex = startMessageIndex; mIndex < messages.length; mIndex++) {
+                    const finalizedMessage = applySpintax(messages[mIndex]);
+                    console.log(` -> Sending channel message #${mIndex + 1}/${messages.length}...`);
+                    await sendMessageWithRetry(sock, channelInfo.id, { text: finalizedMessage }, 3, false);
+
+                    if (mIndex + 1 < messages.length) {
+                        progress.nextGroupIndex = config.groups.length;
+                        progress.nextMessageIndex = mIndex + 1;
+                        progress.messageFingerprint = messageFingerprint;
+                    } else {
+                        progress.nextGroupIndex = config.groups.length;
+                        progress.nextMessageIndex = 0;
+                        progress.messageFingerprint = null;
+                        progress.channelCompleted = true;
+                    }
+                    await saveBroadcastProgress(progress);
+                }
+                console.log(`✔ Completed posting to channel: ${channelInfo.id}`);
+                } catch (err) {
+                console.error('❌ Failed posting to the channel:', err.message);
+                broadcastFailed = true;
+                stopping = true;
+                }
+            }
+
+            if (broadcastFailed) {
+                console.error('Broadcast stopped at the failed destination. The next run will resume from the last saved checkpoint.');
+            } else {
+                await clearBroadcastProgress();
+                console.log('\n========================================');
+                console.log('All configured groups have been processed.');
+                console.log('========================================\n');
+            }
             stopping = true;
+            await new Promise(resolve => setTimeout(resolve, 2500));
             await sock.end(undefined);
             console.log('WhatsApp connection closed. The process will now exit.');
         }
